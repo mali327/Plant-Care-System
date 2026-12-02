@@ -1,24 +1,24 @@
-
 #include <LiquidCrystal.h>
 #include <DHT.h>
 
 // ================== Calibrated numbers* ==================
+// Based on 60% of FAO ASDL (~24% depletion) for spearmint.
 #define PLANT_NAME       "Mint"
-#define WET_SOIL         248
-#define DRY_SOIL         380
-#define PUMP_SEC         1
+#define DRY_SOIL         205      // below this = too dry
+#define WET_SOIL         265      // above this = too wet
+#define PUMP_MS          500
+#define TANK_BUDGET_MS   4000
 #define WAIT_MIN         60
 #define COLD_WARNING_C   10
 #define ENC_STEPS        1
 // ========================================================
 
 // ---------- Safety limits ----------
-#define MAX_PUMP_SEC     10
-#define MAX_TRIES        3
-#define MAX_WATERINGS    4
+#define MAX_PUMP_MS      10000
+#define MAX_TRIES        6
 #define SETTLE_SEC       10
-#define SENSOR_MIN       100
-#define SENSOR_MAX       800
+#define SENSOR_MIN       30       
+#define SENSOR_MAX       850      
 #define IDLE_RETURN_MS   30000UL
 
 // ---------- Pins ----------
@@ -37,7 +37,7 @@ LiquidCrystal lcd(7, 6, 5, 4, 3, 2);
 DHT dht(DHT_PIN, DHT11);
 
 // ---------- Pages ----------
-enum Page { P_OVERVIEW, P_SOIL, P_PUMP, P_TEMP, P_CONTROL, NUM_PAGES };
+enum Page { P_OVERVIEW, P_SOIL, P_CONTROL, P_TEMP, P_PUMP, NUM_PAGES };
 
 int page = P_OVERVIEW;
 bool needRedraw = true;
@@ -52,6 +52,7 @@ bool cooling = false;
 bool hasWatered = false;
 int tries = 0;
 unsigned int totalRuns = 0;
+unsigned long totalPumpMs = 0;   // pump time used since last tank refill
 bool refillNeeded = false;
 unsigned long pumpStart = 0;
 unsigned long lastWaterEnd = 0;
@@ -202,13 +203,14 @@ void draw() {
 
     case P_SOIL:
       snprintf(l0, sizeof(l0), "Soil now: %d", moisture);
-      snprintf(l1, sizeof(l1), "W<%d D>%d",
-               WET_SOIL, DRY_SOIL);
+      snprintf(l1, sizeof(l1), "D<%d W>%d",
+               DRY_SOIL, WET_SOIL);
       break;
 
     case P_PUMP:
-      snprintf(l0, sizeof(l0), "Pump: %s %ds",
-               pumpOn ? "ON" : "OFF", PUMP_SEC);
+      snprintf(l0, sizeof(l0), "Pump: %s %d.%ds",
+               pumpOn ? "ON" : "OFF",
+               PUMP_MS / 1000, (PUMP_MS % 1000) / 100);
 
       if (hasWatered) {
         snprintf(l1, sizeof(l1), "Last:%lum Run:%u",
@@ -294,11 +296,10 @@ void loop() {
   // Stop pump on time
   if (pumpOn) {
 
-    int sec = PUMP_SEC < MAX_PUMP_SEC
-              ? PUMP_SEC : MAX_PUMP_SEC;
+    unsigned long ms = PUMP_MS < MAX_PUMP_MS
+                       ? PUMP_MS : MAX_PUMP_MS;
 
-    if (millis() - pumpStart >=
-        (unsigned long)sec * 1000UL) {
+    if (millis() - pumpStart >= ms) {
 
       pumpSet(false);
       cooling = true;
@@ -325,6 +326,7 @@ void loop() {
 
     if (refillNeeded) {
         totalRuns = 0;
+        totalPumpMs = 0;      // tank refilled: reset water budget
         refillNeeded = false;
         tries = 0;
         cooling = false;
@@ -374,20 +376,20 @@ void loop() {
     static bool tooWetState = false;
     static bool tooDryState = false;
 
-    // Wet status with a 10-point tolerance
-    // Wet status with a 20-point tolerance
-    if (!tooWetState && moisture < WET_SOIL) {
+    // HIGHER = WETTER.
+    // Too wet: above WET_SOIL, clears 20 points below it
+    if (!tooWetState && moisture > WET_SOIL) {
         tooWetState = true;
     }
-    else if (tooWetState && moisture > WET_SOIL + 20) {
+    else if (tooWetState && moisture < WET_SOIL - 20) {
         tooWetState = false;
     }
 
-    // Dry status with a 20-point tolerance
-    if (!tooDryState && moisture > DRY_SOIL) {
+    // Too dry: below DRY_SOIL, clears 20 points above it
+    if (!tooDryState && moisture < DRY_SOIL) {
         tooDryState = true;
     }
-    else if (tooDryState && moisture < DRY_SOIL - 20) {
+    else if (tooDryState && moisture > DRY_SOIL + 20) {
         tooDryState = false;
     }
 
@@ -419,8 +421,11 @@ void loop() {
           pumpStart = millis();
           tries++;
           totalRuns++;
+          totalPumpMs += PUMP_MS;
 
-          if (totalRuns >= MAX_WATERINGS) {
+          // Tank warning is based on total pump time, so it stays
+          // correct if PUMP_MS is changed
+          if (totalPumpMs >= TANK_BUDGET_MS) {
             refillNeeded = true;
           }
       }
